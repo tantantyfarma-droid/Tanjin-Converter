@@ -35,7 +35,6 @@ progress{width:100%;height:14px}
 <body>
 <main>
 <h1>TanJin Converter</h1>
-<p class="sub">Converts manhwa into 320×480 pages for your TanJin reader. Everything happens on your device; nothing is uploaded.</p>
 <div class="tabs"><button id="tabm" class="tab on">Manhwa</button><button id="tabb" class="tab">Books</button></div>
 
 <div id="tabManhwa">
@@ -71,7 +70,6 @@ progress{width:100%;height:14px}
 <div id="tabBooks" hidden>
 <div class="card">
 <b>Books and stories (EPUB or text)</b>
-<p class="hint">Only convert books you own or have permission to use. Copy-protected (DRM) EPUBs can’t be converted.</p>
 <label for="btitle">Book title</label>
 <input type="text" id="btitle" placeholder="e.g. My Story" autocomplete="off">
 <div style="height:14px"></div>
@@ -103,10 +101,6 @@ progress{width:100%;height:14px}
 <div id="log"></div>
 </div>
 
-<div class="card">
-<b>How the reader will see it</b>
-<ol><li>Images resized to 320 px wide</li><li>Joined into one strip per chapter, cut into pages up to 480 px tall</li><li>Saved as standard JPG: <code>Series/Chapter_001/001.jpg</code></li></ol>
-</div>
 </main>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
@@ -225,6 +219,8 @@ goEl.addEventListener('click', async () => {
     const series = safe($('series').value.trim() || 'Series');
     const startNum = Math.max(1, parseInt($('startnum').value, 10) || 1);
     let firstPage = null;
+    const bigFiles = [...filesEl.files].filter(f => f.size > 300 * 1048576);
+    if (bigFiles.length) log('Note: ' + bigFiles.map(f => f.name + ' (' + Math.round(f.size / 1048576) + ' MB)').join(', ') + ' is large. Some phones cannot read files this big in the browser; if it fails, split it into smaller zips.');
     log('Reading files…');
     const chapters = await loadChapters(filesEl.files);
     const total = chapters.reduce((n, c) => n + c.items.length, 0);
@@ -462,6 +458,7 @@ function loadSettings() { try { KEYS.forEach(k => { const v = localStorage.getIt
 
 function friendly(e) {  // plain-language messages for the usual problems
   const m = String((e && e.message) || e);
+  if (/could not be read|NotReadable|permission problems/i.test(m)) return 'Your phone could not read that file. Try: choose it again; pick it from the Files or Downloads app (not Drive, Photos or Recent); make sure it is fully saved on the phone; close other apps. If it is very large (hundreds of MB), split it into a few smaller zips, or convert it on a computer with manhwa_prep.py.';
   if (/memory|allocation|quota/i.test(m)) return 'The phone ran out of memory. Try fewer chapters at a time.';
   if (/bitmap|decode|image|source/i.test(m)) return 'One of the pictures could not be read. Check that every file is a normal image (JPG, PNG or WebP).';
   if (/zip|central directory|corrupt/i.test(m)) return 'That file could not be opened as a ZIP or EPUB. It may be damaged or incomplete.';
