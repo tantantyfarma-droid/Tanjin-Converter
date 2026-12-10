@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>TanJin Converter</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%233b5bdb'/%3E%3Ctext x='32' y='42' font-size='28' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'%3ETJ%3C/text%3E%3C/svg%3E">
+<title>BurdaGo Converter</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%233b5bdb'/%3E%3Ctext x='32' y='42' font-size='28' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'%3EBG%3C/text%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f5f1;--card:#fff;--text:#1d1d1b;--muted:#6b6a65;--accent:#3b5bdb;--accent-text:#fff;--border:#dcdad2;--ok:#2b8a3e;--err:#c92a2a;
 box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
@@ -34,7 +34,7 @@ progress{width:100%;height:14px}
 </head>
 <body>
 <main>
-<h1>TanJin Converter</h1>
+<h1>BurdaGo Converter</h1>
 <div class="tabs"><button id="tabm" class="tab on">Manhwa</button><button id="tabb" class="tab">Books</button></div>
 
 <div id="tabManhwa">
@@ -63,8 +63,10 @@ progress{width:100%;height:14px}
 <div class="card" id="done" hidden>
 <img id="pv" alt="Preview of the first page" hidden style="display:block;max-width:150px;border-radius:8px;margin:0 0 12px">
 <button id="save">Save ZIP</button>
+<div id="moreParts" style="display:flex;flex-direction:column;gap:8px;margin-top:8px"></div>
 <a id="dl" class="hint" hidden>If the download didn’t start, tap here.</a>
-<p class="hint">Easiest: open the TanJin menu, tap Wi-Fi, join its hotspot with your phone, and upload this ZIP at 192.168.4.1. Or unzip it and copy the series folder onto the SD card (keep the folder structure).</p>
+<p class="hint" id="partsHint" hidden></p>
+<p class="hint">Easiest: open the BurdaGo menu, tap Wi-Fi, join its hotspot with your phone, and upload this ZIP at 192.168.4.1. Or unzip it and copy the series folder onto the SD card (keep the folder structure).</p>
 </div>
 
 <div id="tabBooks" hidden>
@@ -125,13 +127,105 @@ function log(msg, cls) {
 
 filesEl.addEventListener('change', () => { goEl.disabled = !filesEl.files.length; });
 
+// ---------- Reading a zip/cbz in pieces: only the picture being converted is ever in memory, so any file size works ----------
+// <<ZIPLAZY
+async function readZipEntry(file, e) {
+  if (e.flags & 1) throw new Error('This ZIP is password protected.');
+  const lh = new DataView(await file.slice(e.lho, e.lho + 30).arrayBuffer());
+  if (lh.getUint32(0, true) !== 0x04034b50) throw new Error('This ZIP is damaged (a bad entry header).');
+  const start = e.lho + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+  const raw = file.slice(start, start + e.csize);
+  if (e.method === 0) return raw;  // stored
+  if (e.method === 8) return await new Response(raw.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+  throw new Error('This ZIP uses a compression type that is not supported.');
+}
+
+async function openZipLazy(file) {
+  if (typeof DecompressionStream === 'undefined' || !file.slice || !file.stream) return null;  // an old browser
+  const size = file.size;
+  if (size < 22) throw new Error('That file is empty or is not a ZIP/CBZ.');
+  const tailLen = Math.min(size, 65557);
+  const tail = new DataView(await file.slice(size - tailLen, size).arrayBuffer());
+  let eocd = -1;
+  for (let i = tailLen - 22; i >= 0; i--) {
+    if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('That file does not look like a ZIP/CBZ (it may be damaged or incomplete).');
+  let total = tail.getUint16(eocd + 10, true);
+  let cdSize = tail.getUint32(eocd + 12, true);
+  let cdOffset = tail.getUint32(eocd + 16, true);
+  if (total === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) {  // ZIP64: very many files, or very big
+    const abs = size - tailLen + eocd;
+    const loc = new DataView(await file.slice(abs - 20, abs).arrayBuffer());
+    if (loc.getUint32(0, true) === 0x07064b50) {
+      const z64 = Number(loc.getBigUint64(8, true));
+      const z = new DataView(await file.slice(z64, z64 + 56).arrayBuffer());
+      if (z.getUint32(0, true) !== 0x06064b50) throw new Error('This ZIP is damaged (bad ZIP64 directory).');
+      total = Number(z.getBigUint64(32, true));
+      cdSize = Number(z.getBigUint64(40, true));
+      cdOffset = Number(z.getBigUint64(48, true));
+    }
+  }
+  const cd = new DataView(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+  const td = new TextDecoder('utf-8');
+  const files = {};
+  let p = 0;
+  for (let n = 0; n < total && p + 46 <= cd.byteLength; n++) {
+    if (cd.getUint32(p, true) !== 0x02014b50) break;
+    const flags = cd.getUint16(p + 8, true);
+    const method = cd.getUint16(p + 10, true);
+    let csize = cd.getUint32(p + 20, true);
+    let usize = cd.getUint32(p + 24, true);
+    const nlen = cd.getUint16(p + 28, true);
+    const elen = cd.getUint16(p + 30, true);
+    const clen = cd.getUint16(p + 32, true);
+    let lho = cd.getUint32(p + 42, true);
+    const name = td.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nlen));
+    if (csize === 0xFFFFFFFF || usize === 0xFFFFFFFF || lho === 0xFFFFFFFF) {  // the real numbers are in the ZIP64 extra field
+      let q = p + 46 + nlen;
+      const end = q + elen;
+      while (q + 4 <= end) {
+        const id = cd.getUint16(q, true), len = cd.getUint16(q + 2, true);
+        if (id === 1) {
+          let r = q + 4;
+          if (usize === 0xFFFFFFFF) { usize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (csize === 0xFFFFFFFF) { csize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (lho === 0xFFFFFFFF) { lho = Number(cd.getBigUint64(r, true)); r += 8; }
+          break;
+        }
+        q += 4 + len;
+      }
+    }
+    p += 46 + nlen + elen + clen;
+    const entry = {flags, method, csize, lho};
+    files[name] = {name, dir: name.endsWith('/'), async: () => readZipEntry(file, entry)};
+  }
+  return {files};
+}
+// ZIPLAZY>>
+
+async function openZip(file) {
+  const LIMIT = 250 * 1048576;  // JSZip (the fallback) loads the whole file into memory
+  if (typeof DecompressionStream === 'undefined') {
+    if (file.size > LIMIT) throw new Error('This browser cannot read a zip this big. Update Chrome or Firefox, or split the file into smaller zips.');
+    return JSZip.loadAsync(file);
+  }
+  try {
+    return await openZipLazy(file);
+  } catch (e) {
+    const m = String((e && e.message) || e);
+    if (file.size <= LIMIT && !/could not be read|NotReadable|permission/i.test(m)) return JSZip.loadAsync(file);  // an unusual zip: let JSZip try
+    throw e;
+  }
+}
+
 async function loadChapters(fileList) {
   const files = [...fileList].sort(natural);
   const chapters = [];
   const loose = files.filter(f => isImage(f.name) || f.type.startsWith('image/'));
   if (loose.length) chapters.push({name: 'Loose images', items: loose.map(f => ({name: f.name, blob: f}))});
   for (const f of files.filter(f => isArchive(f.name))) {
-    const zip = await JSZip.loadAsync(f);
+    const zip = await openZip(f);
     const entries = Object.values(zip.files).filter(e => !e.dir && isImage(e.name) && !/__MACOSX/.test(e.name));
     entries.sort(natural);
     // A zip with one sub-folder per chapter = a whole series in one file
@@ -210,8 +304,7 @@ async function convertChapter(items, onPage, onItem) {
 }
 
 goEl.addEventListener('click', async () => {
-  if (window.dlUrl) { URL.revokeObjectURL(window.dlUrl); window.dlUrl = null; }
-  $('dl').hidden = true;
+  resetDownloads();
   saveSettings();
   goEl.disabled = true; doneEl.hidden = true; logEl.textContent = ''; resultBlob = null;
   bar.hidden = false; bar.value = 0; $('outcard').hidden = false;
@@ -219,31 +312,34 @@ goEl.addEventListener('click', async () => {
     const series = safe($('series').value.trim() || 'Series');
     const startNum = Math.max(1, parseInt($('startnum').value, 10) || 1);
     let firstPage = null;
-    const bigFiles = [...filesEl.files].filter(f => f.size > 300 * 1048576);
-    if (bigFiles.length) log('Note: ' + bigFiles.map(f => f.name + ' (' + Math.round(f.size / 1048576) + ' MB)').join(', ') + ' is large. Some phones cannot read files this big in the browser; if it fails, split it into smaller zips.');
     log('Reading files…');
     const chapters = await loadChapters(filesEl.files);
     const total = chapters.reduce((n, c) => n + c.items.length, 0);
     if (!total) throw new Error('No images found in the selection.');
-    const zip = new JSZip();
+    const PART_BYTES = 100 * 1048576;  // a big series is split into ZIPs of about this size, so the phone can build and send each one
+    const blobs = [];
+    let zip = new JSZip(), zipBytes = 0;
+    const mc = $('mcover').files[0];
+    if (mc) { const cj = await coverJpg(mc); zip.file(series + '/cover.jpg', cj); zipBytes += cj.size || cj.byteLength || 0; log('Cover added', 'ok'); }
     let done = 0;
     for (let i = 0; i < chapters.length; i++) {
       const ch = chapters[i];
       const folder = 'Chapter_' + String(i + startNum).padStart(3, '0');
       log(folder + ' ← ' + ch.name + ' (' + ch.items.length + ' images)');
       const pages = await convertChapter(ch.items,
-        (n, blob) => { if (!firstPage) firstPage = blob; zip.file(series + '/' + folder + '/' + String(n).padStart(3, '0') + '.jpg', blob); },
+        (n, blob) => { if (!firstPage) firstPage = blob; zipBytes += blob.size; zip.file(series + '/' + folder + '/' + String(n).padStart(3, '0') + '.jpg', blob); },
         () => { done++; bar.value = Math.round(done / total * 100); });
       log('  → ' + pages + ' pages', 'ok');
+      if (zipBytes >= PART_BYTES && i < chapters.length - 1) {  // that part is full: pack it and start the next
+        log('Packing part ' + (blobs.length + 1) + '…');
+        blobs.push(await zip.generateAsync({type: 'blob', compression: 'STORE'}));
+        zip = new JSZip();
+        zipBytes = 0;
+      }
     }
-    const mc = $('mcover').files[0];
-    if (mc) { zip.file(series + '/cover.jpg', await coverJpg(mc)); log('Cover added', 'ok'); }
     log('Packing ZIP…');
-    resultBlob = await zip.generateAsync({type: 'blob', compression: 'STORE'});
-    resultName = series + '_reader.zip';
-    log('Done: ' + (resultBlob.size / 1048576).toFixed(1) + ' MB', 'ok');
-    showPreview(firstPage);
-    doneEl.hidden = false;
+    blobs.push(await zip.generateAsync({type: 'blob', compression: 'STORE'}));
+    showResults(blobs, series + '_reader', firstPage);
   } catch (e) {
     log(friendly(e), 'err');
   } finally {
@@ -251,22 +347,57 @@ goEl.addEventListener('click', async () => {
   }
 });
 
-$('save').addEventListener('click', () => {
-  if (!resultBlob) return;
-  if (window.dlUrl) URL.revokeObjectURL(window.dlUrl);
-  window.dlUrl = URL.createObjectURL(resultBlob);
+window.dlUrls = [];
+function resetDownloads() {  // forget the previous result before a new conversion
+  window.dlUrls.forEach(u => URL.revokeObjectURL(u));
+  window.dlUrls = [];
+  $('dl').hidden = true;
+  $('moreParts').textContent = '';
+  $('partsHint').hidden = true;
+  $('save').textContent = 'Save ZIP';
+}
+
+function startDownload(blob, name) {
+  const url = URL.createObjectURL(blob);
+  window.dlUrls.push(url);
   const a = document.createElement('a');
-  a.href = window.dlUrl;
-  a.download = resultName;
+  a.href = url;
+  a.download = name;
   document.body.appendChild(a);
   a.click();
   a.remove();
   const link = $('dl');  // backup link in case the browser blocked the automatic download
-  link.href = window.dlUrl;
-  link.download = resultName;
+  link.href = url;
+  link.download = name;
   link.hidden = false;
-  log('Download started: ' + resultName, 'ok');
-});
+  log('Download started: ' + name, 'ok');
+}
+
+function showResults(blobs, base, firstPage) {  // one ZIP, or several when the series is big
+  const n = blobs.length;
+  const nm = k => n === 1 ? base + '.zip' : base + '_part' + (k + 1) + 'of' + n + '.zip';
+  const mb = b => (b.size / 1048576).toFixed(1) + ' MB';
+  resultBlob = blobs[0];
+  resultName = nm(0);
+  $('save').textContent = n === 1 ? 'Save ZIP' : 'Save part 1 of ' + n + ' (' + mb(blobs[0]) + ')';
+  const more = $('moreParts');
+  more.textContent = '';
+  for (let k = 1; k < n; k++) {
+    const b = document.createElement('button');
+    b.textContent = 'Save part ' + (k + 1) + ' of ' + n + ' (' + mb(blobs[k]) + ')';
+    b.addEventListener('click', () => startDownload(blobs[k], nm(k)));
+    more.appendChild(b);
+  }
+  const ph = $('partsHint');
+  ph.hidden = n === 1;
+  if (n > 1) ph.textContent = 'This series is big, so it was split into ' + n + ' ZIPs. Send them one after another: the reader adds each one to the same series, and the chapter numbers continue across the parts.';
+  const totalMb = (blobs.reduce((a, b) => a + b.size, 0) / 1048576).toFixed(1);
+  log('Done: ' + (n === 1 ? '1 ZIP, ' : n + ' ZIPs, ') + totalMb + ' MB', 'ok');
+  showPreview(firstPage);
+  doneEl.hidden = false;
+}
+
+$('save').addEventListener('click', () => { if (resultBlob) startDownload(resultBlob, resultName); });
 
 // ---------- Books: EPUB / TXT / pasted text -> 320-wide text pages ----------
 const BW = 320, PAD = 18;
@@ -402,7 +533,7 @@ async function readEpub(file) {
 }
 
 $('gob').addEventListener('click', async () => {
-  if (window.dlUrl) { URL.revokeObjectURL(window.dlUrl); window.dlUrl = null; }
+  resetDownloads();
   saveSettings();
   $('dl').hidden = true; doneEl.hidden = true; logEl.textContent = ''; resultBlob = null;
   bar.hidden = false; bar.value = 0; $('outcard').hidden = false; $('gob').disabled = true;
